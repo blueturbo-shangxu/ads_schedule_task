@@ -1,0 +1,18 @@
+{
+  "test_suite": "Data Sync Test Suite",
+  "advertiser_id": "7344928260997824514",
+  "execution_time": "2026-02-06T13:12:15.135117+00:00",
+  "total_tests": 1,
+  "total_duration": 1.3297700881958008,
+  "average_duration": 1.3297700881958008,
+  "results": [
+    {
+      "name": "test_01_sync_advertiser_info",
+      "status": "PASS",
+      "duration": 1.3297700881958008,
+      "synced_count": 1,
+      "advertiser_name": "Aliexpress-Tiktok-CA-拉新1",
+      "currency": "USD"
+    }
+  ]
+}
