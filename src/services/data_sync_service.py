@@ -1255,6 +1255,7 @@ class DataSyncService:
         1. Fetches the list of advertiser IDs from TikTok API using /oauth2/advertiser/get/
         2. Updates tt_auth_tokens.advertiser_ids for the current access token
         3. Syncs advertiser information to tt_advertisers table
+        4. If token is expired/invalid, marks the token as inactive
 
         Returns:
             Result summary with updated advertiser count
@@ -1262,6 +1263,9 @@ class DataSyncService:
         Raises:
             Exception: If API call or database update fails
         """
+        from ..models.models import AuthToken
+        from .tiktok_client import TokenExpiredError
+
         logger.info("Starting advertiser list update for authorized account")
 
         try:
@@ -1281,7 +1285,6 @@ class DataSyncService:
                 }
 
             # Update tt_auth_tokens table
-            from ..models.models import AuthToken
             auth_token_record = self.db.query(AuthToken).filter(
                 AuthToken.access_token == self.client.access_token
             ).first()
@@ -1291,7 +1294,7 @@ class DataSyncService:
                 auth_token_record.advertiser_ids = advertiser_ids
                 auth_token_record.updated_at = get_current_utc_time()
                 self.db.commit()
-                logger.info(f"✓ Updated tt_auth_tokens.advertiser_ids with {len(advertiser_ids)} advertisers")
+                logger.info(f"Updated tt_auth_tokens.advertiser_ids with {len(advertiser_ids)} advertisers")
             else:
                 logger.warning("No matching auth_token record found for the access_token")
 
@@ -1310,7 +1313,7 @@ class DataSyncService:
                     logger.error(f"Failed to sync advertiser {advertiser_id}: {e}")
 
             logger.info(
-                f"✓ Advertiser list update completed: "
+                f"Advertiser list update completed: "
                 f"{synced_count} synced, {failed_count} failed"
             )
 
@@ -1320,6 +1323,31 @@ class DataSyncService:
                 'advertiser_ids': advertiser_ids,
                 'synced_count': synced_count,
                 'failed_count': failed_count
+            }
+
+        except TokenExpiredError as e:
+            # Token is expired or invalid, mark it as inactive
+            logger.warning(f"Token expired or invalid: {e}")
+
+            auth_token_record = self.db.query(AuthToken).filter(
+                AuthToken.access_token == self.client.access_token
+            ).first()
+
+            if auth_token_record:
+                logger.info(
+                    f"Marking token ID {auth_token_record.id} as inactive "
+                    f"(user: {auth_token_record.display_name})"
+                )
+                auth_token_record.is_active = False
+                auth_token_record.updated_at = get_current_utc_time()
+                self.db.commit()
+                logger.info("Token marked as inactive successfully")
+
+            return {
+                'success': False,
+                'token_expired': True,
+                'error': str(e),
+                'message': 'Token expired or invalid, marked as inactive'
             }
 
         except Exception as e:

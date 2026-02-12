@@ -10,6 +10,17 @@ from ..utils.config import config
 from ..utils.logger import logger
 
 
+class TokenExpiredError(Exception):
+    """Exception raised when access token is expired or invalid"""
+
+    # TikTok API error codes for token issues
+    TOKEN_ERROR_CODES = [40001, 40002, 40003, 40100, 40101, 40102, 40103, 40105]
+
+    def __init__(self, message: str, code: int = None):
+        self.code = code
+        super().__init__(message)
+
+
 class TikTokAPIClient:
     """TikTok Ads API Client with rate limiting"""
 
@@ -195,16 +206,76 @@ class TikTokAPIClient:
         """
         Get list of advertiser IDs authorized for current access token
 
+        This method calls the OAuth2 advertiser API which requires:
+        - Access-Token in header
+        - secret and app_id as query parameters
+
         Returns:
             List of advertiser IDs
+
+        Raises:
+            TokenExpiredError: If the access token is expired or invalid
         """
         endpoint = "oauth2/advertiser/get/"
-        result = self._make_request('GET', endpoint)
-        advertiser_list = result.get('data', {}).get('list', [])
 
-        # Extract advertiser IDs from the list
-        advertiser_ids = [adv.get('advertiser_id') for adv in advertiser_list if adv.get('advertiser_id')]
-        return advertiser_ids
+        # Add secret and app_id as query parameters per API spec
+        params = {
+            'secret': self.tiktok_config['secret'],
+            'app_id': self.tiktok_config['app_id']
+        }
+
+        self._rate_limit()
+
+        url = f"{self.base_url}/{endpoint}"
+        headers = {
+            "Access-Token": self.access_token
+        }
+
+        try:
+            logger.info(f"API Request: GET {endpoint}")
+
+            response = requests.get(
+                url=url,
+                headers=headers,
+                params=params,
+                timeout=30
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+            # Check for token-related errors
+            code = result.get('code', 0)
+            if code in TokenExpiredError.TOKEN_ERROR_CODES:
+                error_msg = result.get('message', 'Token expired or invalid')
+                logger.error(f"Token error: {code} - {error_msg}")
+                raise TokenExpiredError(error_msg, code)
+
+            # Check other API errors
+            if code != 0:
+                error_msg = result.get('message', 'Unknown error')
+                logger.error(f"API Error: {code} - {error_msg}")
+                raise Exception(f"TikTok API Error: {error_msg}")
+
+            logger.info(f"API Success: {endpoint}")
+
+            advertiser_list = result.get('data', {}).get('list', [])
+
+            # Extract advertiser IDs from the list
+            advertiser_ids = [
+                adv.get('advertiser_id')
+                for adv in advertiser_list
+                if adv.get('advertiser_id')
+            ]
+
+            logger.info(f"Found {len(advertiser_ids)} authorized advertisers")
+            return advertiser_ids
+
+        except TokenExpiredError:
+            raise
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Request failed: {e}")
+            raise Exception(f"API request failed: {e}")
 
     # ========== Campaign Methods ==========
 

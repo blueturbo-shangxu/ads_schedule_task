@@ -33,6 +33,54 @@ class ChangelogSyncService:
         self.db = db
         self.client = TikTokAPIClient(access_token=access_token)
 
+    def _update_task_error(
+        self,
+        task_id: str,
+        error_type: str,
+        error_message: str,
+        additional_info: Dict[str, Any] = None
+    ) -> None:
+        """
+        Update task with error information, writing to csv_content field
+
+        Args:
+            task_id: Task ID
+            error_type: Type of error (e.g., 'API_ERROR', 'TIMEOUT', 'DOWNLOAD_ERROR')
+            error_message: Error message
+            additional_info: Additional context information
+        """
+        try:
+            task = self.db.query(ChangelogTask).filter(
+                ChangelogTask.task_id == task_id
+            ).first()
+
+            if task:
+                # Build error info as structured text
+                error_info = {
+                    'error_type': error_type,
+                    'error_message': error_message,
+                    'timestamp': datetime.now().isoformat(),
+                    'advertiser_id': task.advertiser_id,
+                    'task_id': task_id,
+                    'start_time': task.start_time.isoformat() if task.start_time else None,
+                    'end_time': task.end_time.isoformat() if task.end_time else None
+                }
+
+                if additional_info:
+                    error_info.update(additional_info)
+
+                # Write error info to csv_content as JSON string
+                task.csv_content = json.dumps(error_info, ensure_ascii=False, indent=2)
+                task.error_message = error_message
+                task.status = 'FAILED'
+                task.completed_at = get_current_utc_time()
+                self.db.commit()
+
+                logger.info(f"Updated task {task_id} with error info in csv_content")
+
+        except Exception as e:
+            logger.error(f"Failed to update task error info: {e}")
+
     def create_sync_task(
         self,
         advertiser_id: str,
@@ -50,6 +98,7 @@ class ChangelogSyncService:
         Returns:
             Task information
         """
+        task = None
         try:
             # Format datetime for API
             start_time_str = start_time.strftime('%Y-%m-%d %H:%M:%S')
@@ -99,6 +148,37 @@ class ChangelogSyncService:
         except Exception as e:
             logger.error(f"Failed to create changelog task: {e}")
             self.db.rollback()
+
+            # Create a failed task record to log the error
+            error_info = {
+                'error_type': 'CREATE_TASK_FAILED',
+                'error_message': str(e),
+                'timestamp': datetime.now().isoformat(),
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat() if start_time else None,
+                'end_time': end_time.isoformat() if end_time else None,
+                'exception_type': type(e).__name__
+            }
+
+            try:
+                # Create a failed task record with error info in csv_content
+                failed_task = ChangelogTask(
+                    advertiser_id=advertiser_id,
+                    task_id=f"FAILED_{advertiser_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    start_time=start_time,
+                    end_time=end_time,
+                    status='FAILED',
+                    error_message=str(e),
+                    csv_content=json.dumps(error_info, ensure_ascii=False, indent=2),
+                    completed_at=get_current_utc_time()
+                )
+                self.db.add(failed_task)
+                self.db.commit()
+                logger.info(f"Created failed task record for advertiser {advertiser_id}")
+            except Exception as db_error:
+                logger.error(f"Failed to create failed task record: {db_error}")
+                self.db.rollback()
+
             raise
 
     def check_task_status(self, task_id: str) -> Dict[str, Any]:
@@ -127,6 +207,7 @@ class ChangelogSyncService:
             )
 
             status = api_response.get('status', 'UNKNOWN')
+            error_message = api_response.get('error_message')
 
             # Update task status in database
             task.status = status
@@ -136,13 +217,21 @@ class ChangelogSyncService:
                 task.completed_at = get_current_utc_time()
 
             if status == 'FAILED':
-                task.error_message = api_response.get('error_message')
-
-            self.db.commit()
+                task.error_message = error_message
+                # Write error info to csv_content
+                self._update_task_error(
+                    task_id=task_id,
+                    error_type='API_TASK_FAILED',
+                    error_message=error_message or 'Task failed without error message',
+                    additional_info={'api_response': api_response}
+                )
+            else:
+                self.db.commit()
 
             return {
                 'task_id': task_id,
                 'status': status,
+                'error_message': error_message,
                 'advertiser_id': task.advertiser_id,
                 'start_time': task.start_time.isoformat(),
                 'end_time': task.end_time.isoformat(),
@@ -164,6 +253,7 @@ class ChangelogSyncService:
         Returns:
             Sync result summary
         """
+        task = None
         try:
             # Get task from database
             task = self.db.query(ChangelogTask).filter(
@@ -186,13 +276,27 @@ class ChangelogSyncService:
             # Parse changelog data
             changelog_data = api_response.get('changelog_parsed')
             if not changelog_data:
-                raise ValueError("No changelog data returned")
+                error_msg = "No changelog data returned from API"
+                self._update_task_error(
+                    task_id=task_id,
+                    error_type='DOWNLOAD_ERROR',
+                    error_message=error_msg,
+                    additional_info={'api_response': str(api_response)[:1000]}
+                )
+                raise ValueError(error_msg)
 
             file_data = changelog_data.get('file_data')
             file_name = changelog_data.get('file_name')
 
             if not file_data:
-                raise ValueError("No file_data in changelog")
+                error_msg = "No file_data in changelog response"
+                self._update_task_error(
+                    task_id=task_id,
+                    error_type='DOWNLOAD_ERROR',
+                    error_message=error_msg,
+                    additional_info={'changelog_data_keys': list(changelog_data.keys())}
+                )
+                raise ValueError(error_msg)
 
             # Update task with file name and csv content
             task.file_name = file_name
@@ -226,6 +330,7 @@ class ChangelogSyncService:
             # Sync to database
             synced_count = 0
             failed_count = 0
+            sync_errors = []
 
             for changelog_data in changelogs:
                 try:
@@ -233,6 +338,7 @@ class ChangelogSyncService:
                     synced_count += 1
                 except Exception as e:
                     failed_count += 1
+                    sync_errors.append(str(e))
                     logger.error(f"Failed to sync changelog: {e}")
 
             # Commit all changes
@@ -244,6 +350,15 @@ class ChangelogSyncService:
             task.failed_records = failed_count
             task.status = 'SYNCED'
             task.completed_at = get_current_utc_time()
+
+            # If there were sync errors, append them to csv_content
+            if sync_errors:
+                error_summary = f"\n\n--- SYNC ERRORS ({len(sync_errors)}) ---\n"
+                error_summary += "\n".join(sync_errors[:50])  # Limit to first 50 errors
+                if len(sync_errors) > 50:
+                    error_summary += f"\n... and {len(sync_errors) - 50} more errors"
+                task.csv_content = (task.csv_content or '') + error_summary
+
             self.db.commit()
 
             logger.info(
@@ -263,11 +378,14 @@ class ChangelogSyncService:
             logger.error(f"Failed to download and sync changelog: {e}")
             self.db.rollback()
 
-            # Update task with error
+            # Update task with error info in csv_content
             if task:
-                task.status = 'FAILED'
-                task.error_message = str(e)
-                self.db.commit()
+                self._update_task_error(
+                    task_id=task_id,
+                    error_type='SYNC_ERROR',
+                    error_message=str(e),
+                    additional_info={'exception_type': type(e).__name__}
+                )
 
             raise
 
@@ -405,11 +523,158 @@ class ChangelogSyncService:
         self.db.execute(stmt)
         return True
 
+    def sync_changelog(
+        self,
+        advertiser_id: str,
+        start_time: datetime = None,
+        end_time: datetime = None
+    ) -> Dict[str, Any]:
+        """
+        Sync changelog for a specified time range
+
+        This is a general-purpose method for syncing changelog data.
+        It creates a task, polls for completion, and syncs the results.
+
+        Args:
+            advertiser_id: Advertiser ID
+            start_time: Start time (default: yesterday 00:00:00)
+            end_time: End time (default: today 00:00:00)
+
+        Returns:
+            Sync result dict with keys:
+            - success: bool
+            - task_id: str
+            - status: str (SUCCESS, FAILED, TIMEOUT)
+            - synced_count: int (if successful)
+            - failed_count: int (if successful)
+            - error: str (if failed)
+        """
+        # Set default time range: yesterday 00:00:00 to today 00:00:00
+        if start_time is None or end_time is None:
+            today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+            if end_time is None:
+                end_time = today
+            if start_time is None:
+                start_time = today - timedelta(days=1)
+
+        logger.info(
+            f"Starting changelog sync for advertiser {advertiser_id} "
+            f"from {start_time} to {end_time}"
+        )
+
+        task_id = None
+        try:
+            # Create task
+            task_result = self.create_sync_task(advertiser_id, start_time, end_time)
+            task_id = task_result['task_id']
+        except Exception as e:
+            logger.error(f"Failed to create changelog task: {e}")
+            return {
+                'success': False,
+                'task_id': None,
+                'status': 'CREATE_FAILED',
+                'error': str(e),
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat(),
+                'end_time': end_time.isoformat()
+            }
+
+        # Wait for task to complete (with timeout)
+        max_wait_time = 300  # 5 minutes
+        wait_interval = 10   # 10 seconds
+        elapsed_time = 0
+        final_status = None
+        last_error_message = None
+
+        while elapsed_time < max_wait_time:
+            try:
+                status_result = self.check_task_status(task_id)
+                status = status_result['status']
+                last_error_message = status_result.get('error_message')
+
+                if status == 'SUCCESS':
+                    logger.info(f"Task {task_id} completed successfully")
+                    final_status = 'SUCCESS'
+                    break
+                elif status == 'FAILED':
+                    logger.error(f"Task {task_id} failed: {last_error_message}")
+                    final_status = 'FAILED'
+                    break
+                else:
+                    logger.info(f"Task {task_id} status: {status}, waiting...")
+                    time.sleep(wait_interval)
+                    elapsed_time += wait_interval
+            except Exception as e:
+                logger.error(f"Error checking task status: {e}")
+                last_error_message = str(e)
+                time.sleep(wait_interval)
+                elapsed_time += wait_interval
+
+        # Handle timeout
+        if elapsed_time >= max_wait_time and final_status is None:
+            logger.error(f"Task {task_id} timeout after {max_wait_time}s")
+            # Write timeout error to csv_content
+            self._update_task_error(
+                task_id=task_id,
+                error_type='TIMEOUT',
+                error_message=f'Task timeout after {max_wait_time}s',
+                additional_info={
+                    'max_wait_time': max_wait_time,
+                    'elapsed_time': elapsed_time
+                }
+            )
+            return {
+                'success': False,
+                'task_id': task_id,
+                'status': 'TIMEOUT',
+                'error': f'Task timeout after {max_wait_time}s',
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat(),
+                'end_time': end_time.isoformat()
+            }
+
+        # Handle failed task - error already written to csv_content by check_task_status
+        if final_status == 'FAILED':
+            return {
+                'success': False,
+                'task_id': task_id,
+                'status': 'FAILED',
+                'error': last_error_message or 'Task failed',
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat(),
+                'end_time': end_time.isoformat()
+            }
+
+        # Download and sync only on SUCCESS
+        try:
+            sync_result = self.download_and_sync(task_id)
+            return {
+                'success': sync_result.get('success', False),
+                'task_id': task_id,
+                'status': 'SUCCESS',
+                'total_records': sync_result.get('total_records', 0),
+                'synced_count': sync_result.get('synced_count', 0),
+                'failed_count': sync_result.get('failed_count', 0),
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat(),
+                'end_time': end_time.isoformat()
+            }
+        except Exception as e:
+            # Error already written to csv_content by download_and_sync
+            return {
+                'success': False,
+                'task_id': task_id,
+                'status': 'SYNC_ERROR',
+                'error': str(e),
+                'advertiser_id': advertiser_id,
+                'start_time': start_time.isoformat(),
+                'end_time': end_time.isoformat()
+            }
+
+    # Keep sync_last_hour as an alias for backward compatibility
     def sync_last_hour(self, advertiser_id: str) -> Dict[str, Any]:
         """
-        Sync changelog for the last hour
-
-        This method is designed to be called by a scheduled task every hour.
+        Sync changelog for the last hour (backward compatibility wrapper)
 
         Args:
             advertiser_id: Advertiser ID
@@ -417,43 +682,8 @@ class ChangelogSyncService:
         Returns:
             Sync result
         """
-        # Calculate time range (last complete hour)
-        now = datetime.utcnow()
+        now = datetime.now()
         end_time = now.replace(minute=0, second=0, microsecond=0)
         start_time = end_time - timedelta(hours=1)
 
-        logger.info(
-            f"Starting hourly changelog sync for advertiser {advertiser_id} "
-            f"from {start_time} to {end_time}"
-        )
-
-        # Create task
-        task_result = self.create_sync_task(advertiser_id, start_time, end_time)
-        task_id = task_result['task_id']
-
-        # Wait for task to complete (with timeout)
-        max_wait_time = 300  # 5 minutes
-        wait_interval = 10   # 10 seconds
-        elapsed_time = 0
-
-        while elapsed_time < max_wait_time:
-            status_result = self.check_task_status(task_id)
-            status = status_result['status']
-
-            if status == 'SUCCESS':
-                logger.info(f"Task {task_id} completed successfully")
-                break
-            elif status == 'FAILED':
-                raise Exception(f"Task {task_id} failed")
-            else:
-                logger.info(f"Task {task_id} status: {status}, waiting...")
-                time.sleep(wait_interval)
-                elapsed_time += wait_interval
-
-        if elapsed_time >= max_wait_time:
-            raise Exception(f"Task {task_id} timeout after {max_wait_time}s")
-
-        # Download and sync
-        sync_result = self.download_and_sync(task_id)
-
-        return sync_result
+        return self.sync_changelog(advertiser_id, start_time, end_time)

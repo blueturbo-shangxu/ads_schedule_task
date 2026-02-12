@@ -55,8 +55,12 @@ class Advertiser(Base):
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
 
+    # Manual sync flag - only advertisers with sync_enabled=True will be synced
+    sync_enabled = Column(Boolean, default=False, nullable=False)
+
     __table_args__ = (
         Index('idx_tt_advertisers_status', 'status'),
+        Index('idx_tt_advertisers_sync_enabled', 'sync_enabled'),
     )
 
 

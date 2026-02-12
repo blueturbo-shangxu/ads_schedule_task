@@ -33,6 +33,8 @@ def start_celery_worker():
     """Start Celery worker"""
     from celery.bin import worker
     from src.tasks.celery_app import celery_app
+    # Import tasks to register them
+    from src.tasks import sync_tasks  # noqa: F401
 
     worker_instance = worker.worker(app=celery_app)
     options = {
