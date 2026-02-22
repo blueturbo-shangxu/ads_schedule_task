@@ -789,3 +789,413 @@ def daily_sync_changelog(self):
             results['success'] = False
             results['error'] = str(e)
             raise
+
+
+@celery_app.task(base=DatabaseTask, bind=True, name='tasks.hourly_sync_performance_data')
+def hourly_sync_performance_data(self):
+    """
+    Task 4: Hourly sync of performance data for advertisers with sync_enabled=True
+
+    This task:
+    1. Queries advertisers with sync_enabled=True from tt_advertisers
+    2. Calculates the time range: last 3 hours (from 3 hours ago to now)
+       - Example: If now is 14:00, sync data from 11:00:00 to 14:00:00
+    3. For each advertiser, syncs hourly performance data
+    4. Records sync task status in tt_sync_tasks
+
+    Schedule: Every hour at :00 (e.g., 00:00, 01:00, 02:00, etc.)
+
+    Note: Each sync covers 3 hours of data, within TikTok API's 12-hour limit.
+
+    Returns:
+        dict: Summary of the sync operation
+    """
+    task_id = self.request.id or str(uuid.uuid4())
+    logger.info(f"[Task {task_id}] Starting hourly performance data sync")
+
+    # Calculate time range: last 3 hours
+    now = datetime.now()
+    # Round down to the hour
+    end_time = now.replace(minute=0, second=0, microsecond=0)
+    start_time = end_time - timedelta(hours=3)
+
+    start_datetime = start_time.strftime('%Y-%m-%d %H:%M:%S')
+    end_datetime = end_time.strftime('%Y-%m-%d %H:%M:%S')
+
+    logger.info(
+        f"[Task {task_id}] Performance data time range: {start_datetime} to {end_datetime} "
+        f"(3 hours of data)"
+    )
+
+    results = {
+        'task_id': task_id,
+        'task_type': 'hourly_sync_performance_data',
+        'started_at': datetime.now().isoformat(),
+        'time_range': {
+            'start': start_datetime,
+            'end': end_datetime,
+            'description': 'Last 3 hours'
+        },
+        'advertisers_processed': 0,
+        'advertisers_failed': 0,
+        'advertisers_skipped': 0,
+        'total_records_synced': 0,
+        'sync_results': [],
+        'errors': []
+    }
+
+    with db.session_scope() as session:
+        try:
+            # Get all advertisers with sync_enabled=True
+            sync_enabled_advertisers = session.query(Advertiser).filter(
+                Advertiser.sync_enabled == True
+            ).all()
+
+            sync_enabled_ids = {adv.advertiser_id for adv in sync_enabled_advertisers}
+
+            logger.info(
+                f"[Task {task_id}] Found {len(sync_enabled_ids)} advertisers with sync_enabled=True"
+            )
+
+            if not sync_enabled_ids:
+                logger.warning(f"[Task {task_id}] No advertisers marked for sync")
+                results['completed_at'] = datetime.now().isoformat()
+                results['success'] = True
+                results['message'] = 'No advertisers marked for sync (sync_enabled=True)'
+                return results
+
+            # Get all active tokens with their advertiser IDs
+            active_tokens = session.query(AuthToken).filter(
+                AuthToken.is_active == True,
+                AuthToken.advertiser_ids.isnot(None)
+            ).all()
+
+            # Collect advertiser IDs that are both in token and marked for sync
+            advertiser_token_map = {}
+            for token in active_tokens:
+                if token.advertiser_ids:
+                    for adv_id in token.advertiser_ids:
+                        # Only include advertisers with sync_enabled=True
+                        if adv_id in sync_enabled_ids and adv_id not in advertiser_token_map:
+                            advertiser_token_map[adv_id] = token.access_token
+
+            # Count skipped advertisers
+            all_token_advertisers = set()
+            for token in active_tokens:
+                if token.advertiser_ids:
+                    all_token_advertisers.update(token.advertiser_ids)
+            results['advertisers_skipped'] = len(all_token_advertisers - sync_enabled_ids)
+
+            logger.info(
+                f"[Task {task_id}] Will sync performance data for {len(advertiser_token_map)} advertisers, "
+                f"skipped {results['advertisers_skipped']} (sync_enabled=False)"
+            )
+
+            for advertiser_id, access_token in advertiser_token_map.items():
+                try:
+                    logger.info(
+                        f"[Task {task_id}] Starting performance data sync for advertiser {advertiser_id}"
+                    )
+
+                    # Create sync task record
+                    sync_task = SyncTask(
+                        task_id=f"{task_id}_{advertiser_id}",
+                        task_type='hourly_performance_sync',
+                        advertiser_id=advertiser_id,
+                        start_date=start_time.date(),
+                        end_date=end_time.date(),
+                        status='running',
+                        started_at=get_current_utc_time()
+                    )
+                    session.add(sync_task)
+                    session.commit()
+
+                    # Initialize performance service
+                    perf_service = PerformanceService(session, access_token)
+
+                    # Sync hourly performance data for the last 3 hours
+                    sync_result = perf_service.sync_hourly_performance(
+                        advertiser_id=advertiser_id,
+                        start_datetime=start_datetime,
+                        end_datetime=end_datetime
+                    )
+
+                    # Update sync task record
+                    sync_task.status = 'completed' if sync_result.get('success') else 'failed'
+                    sync_task.progress = 100
+                    sync_task.completed_at = get_current_utc_time()
+                    sync_task.result_summary = sync_result
+                    session.commit()
+
+                    results['advertisers_processed'] += 1
+                    results['total_records_synced'] += sync_result.get('synced_count', 0)
+                    results['sync_results'].append({
+                        'advertiser_id': advertiser_id,
+                        'success': sync_result.get('success', False),
+                        'synced_count': sync_result.get('synced_count', 0),
+                        'failed_count': sync_result.get('failed_count', 0),
+                        'total_records': sync_result.get('total_records', 0)
+                    })
+
+                    logger.info(
+                        f"[Task {task_id}] Advertiser {advertiser_id} performance data synced: "
+                        f"{sync_result.get('synced_count', 0)} records"
+                    )
+
+                except Exception as e:
+                    error_msg = f"Error syncing performance data for advertiser {advertiser_id}: {str(e)}"
+                    logger.error(f"[Task {task_id}] {error_msg}")
+                    results['errors'].append(error_msg)
+                    results['advertisers_failed'] += 1
+
+                    # Update sync task record with error
+                    try:
+                        sync_task = session.query(SyncTask).filter_by(
+                            task_id=f"{task_id}_{advertiser_id}"
+                        ).first()
+                        if sync_task:
+                            sync_task.status = 'failed'
+                            sync_task.error_message = str(e)
+                            sync_task.completed_at = get_current_utc_time()
+                            session.commit()
+                    except Exception:
+                        pass
+
+                    continue
+
+            results['completed_at'] = datetime.now().isoformat()
+            results['success'] = True
+
+            logger.info(
+                f"[Task {task_id}] Hourly performance data sync completed: "
+                f"{results['advertisers_processed']} advertisers processed, "
+                f"{results['advertisers_failed']} failed, "
+                f"{results['total_records_synced']} total records synced"
+            )
+
+            return results
+
+        except Exception as e:
+            logger.error(f"[Task {task_id}] Hourly performance data sync failed: {e}")
+            results['success'] = False
+            results['error'] = str(e)
+            raise
+
+
+@celery_app.task(base=DatabaseTask, bind=True, name='tasks.daily_sync_performance_data')
+def daily_sync_performance_data(self):
+    """
+    Task 5: Daily sync of performance data for advertisers with sync_enabled=True
+
+    This task:
+    1. Queries advertisers with sync_enabled=True from tt_advertisers
+    2. Syncs yesterday's full 24 hours of data in 2 requests (to comply with 12-hour API limit):
+       - Request 1: Yesterday 00:00:00 to 12:00:00 (12 hours)
+       - Request 2: Yesterday 12:00:00 to 00:00:00 (12 hours)
+    3. Records sync task status in tt_sync_tasks
+
+    Schedule: Daily at 03:00
+
+    Note: This ensures complete data for the previous day, complementing hourly syncs.
+
+    Returns:
+        dict: Summary of the sync operation
+    """
+    task_id = self.request.id or str(uuid.uuid4())
+    logger.info(f"[Task {task_id}] Starting daily performance data sync")
+
+    # Calculate yesterday's date range
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday_start = today - timedelta(days=1)  # Yesterday 00:00:00
+    yesterday_noon = yesterday_start + timedelta(hours=12)  # Yesterday 12:00:00
+    yesterday_end = today  # Today 00:00:00
+
+    logger.info(
+        f"[Task {task_id}] Will sync yesterday's data in 2 requests:\n"
+        f"  Request 1: {yesterday_start.strftime('%Y-%m-%d %H:%M:%S')} to {yesterday_noon.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"  Request 2: {yesterday_noon.strftime('%Y-%m-%d %H:%M:%S')} to {yesterday_end.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    results = {
+        'task_id': task_id,
+        'task_type': 'daily_sync_performance_data',
+        'started_at': datetime.now().isoformat(),
+        'date_range': {
+            'start': yesterday_start.strftime('%Y-%m-%d %H:%M:%S'),
+            'end': yesterday_end.strftime('%Y-%m-%d %H:%M:%S'),
+            'description': "Yesterday's full 24 hours in 2 requests"
+        },
+        'advertisers_processed': 0,
+        'advertisers_failed': 0,
+        'advertisers_skipped': 0,
+        'total_records_synced': 0,
+        'sync_results': [],
+        'errors': []
+    }
+
+    with db.session_scope() as session:
+        try:
+            # Get all advertisers with sync_enabled=True
+            sync_enabled_advertisers = session.query(Advertiser).filter(
+                Advertiser.sync_enabled == True
+            ).all()
+
+            sync_enabled_ids = {adv.advertiser_id for adv in sync_enabled_advertisers}
+
+            logger.info(
+                f"[Task {task_id}] Found {len(sync_enabled_ids)} advertisers with sync_enabled=True"
+            )
+
+            if not sync_enabled_ids:
+                logger.warning(f"[Task {task_id}] No advertisers marked for sync")
+                results['completed_at'] = datetime.now().isoformat()
+                results['success'] = True
+                results['message'] = 'No advertisers marked for sync (sync_enabled=True)'
+                return results
+
+            # Get all active tokens with their advertiser IDs
+            active_tokens = session.query(AuthToken).filter(
+                AuthToken.is_active == True,
+                AuthToken.advertiser_ids.isnot(None)
+            ).all()
+
+            # Collect advertiser IDs that are both in token and marked for sync
+            advertiser_token_map = {}
+            for token in active_tokens:
+                if token.advertiser_ids:
+                    for adv_id in token.advertiser_ids:
+                        if adv_id in sync_enabled_ids and adv_id not in advertiser_token_map:
+                            advertiser_token_map[adv_id] = token.access_token
+
+            # Count skipped advertisers
+            all_token_advertisers = set()
+            for token in active_tokens:
+                if token.advertiser_ids:
+                    all_token_advertisers.update(token.advertiser_ids)
+            results['advertisers_skipped'] = len(all_token_advertisers - sync_enabled_ids)
+
+            logger.info(
+                f"[Task {task_id}] Will sync performance data for {len(advertiser_token_map)} advertisers, "
+                f"skipped {results['advertisers_skipped']} (sync_enabled=False)"
+            )
+
+            for advertiser_id, access_token in advertiser_token_map.items():
+                try:
+                    logger.info(
+                        f"[Task {task_id}] Starting daily performance sync for advertiser {advertiser_id}"
+                    )
+
+                    # Create sync task record
+                    sync_task = SyncTask(
+                        task_id=f"{task_id}_{advertiser_id}",
+                        task_type='daily_performance_sync',
+                        advertiser_id=advertiser_id,
+                        start_date=yesterday_start.date(),
+                        end_date=yesterday_end.date(),
+                        status='running',
+                        started_at=get_current_utc_time()
+                    )
+                    session.add(sync_task)
+                    session.commit()
+
+                    # Initialize performance service
+                    perf_service = PerformanceService(session, access_token)
+
+                    total_synced = 0
+                    total_failed = 0
+
+                    # Request 1: First 12 hours (00:00 - 12:00)
+                    logger.info(
+                        f"[Task {task_id}][{advertiser_id}] Syncing first 12 hours: "
+                        f"{yesterday_start.strftime('%H:%M')} - {yesterday_noon.strftime('%H:%M')}"
+                    )
+                    sync_result_1 = perf_service.sync_hourly_performance(
+                        advertiser_id=advertiser_id,
+                        start_datetime=yesterday_start.strftime('%Y-%m-%d %H:%M:%S'),
+                        end_datetime=yesterday_noon.strftime('%Y-%m-%d %H:%M:%S')
+                    )
+                    total_synced += sync_result_1.get('synced_count', 0)
+                    total_failed += sync_result_1.get('failed_count', 0)
+
+                    # Small delay between requests
+                    time.sleep(2)
+
+                    # Request 2: Second 12 hours (12:00 - 24:00)
+                    logger.info(
+                        f"[Task {task_id}][{advertiser_id}] Syncing second 12 hours: "
+                        f"{yesterday_noon.strftime('%H:%M')} - {yesterday_end.strftime('%H:%M')}"
+                    )
+                    sync_result_2 = perf_service.sync_hourly_performance(
+                        advertiser_id=advertiser_id,
+                        start_datetime=yesterday_noon.strftime('%Y-%m-%d %H:%M:%S'),
+                        end_datetime=yesterday_end.strftime('%Y-%m-%d %H:%M:%S')
+                    )
+                    total_synced += sync_result_2.get('synced_count', 0)
+                    total_failed += sync_result_2.get('failed_count', 0)
+
+                    # Update sync task record
+                    sync_task.status = 'completed'
+                    sync_task.progress = 100
+                    sync_task.completed_at = get_current_utc_time()
+                    sync_task.result_summary = {
+                        'success': True,
+                        'request_1': sync_result_1,
+                        'request_2': sync_result_2,
+                        'total_synced': total_synced,
+                        'total_failed': total_failed
+                    }
+                    session.commit()
+
+                    results['advertisers_processed'] += 1
+                    results['total_records_synced'] += total_synced
+                    results['sync_results'].append({
+                        'advertiser_id': advertiser_id,
+                        'success': True,
+                        'synced_count': total_synced,
+                        'failed_count': total_failed,
+                        'requests': 2
+                    })
+
+                    logger.info(
+                        f"[Task {task_id}] Advertiser {advertiser_id} daily sync completed: "
+                        f"{total_synced} records synced in 2 requests"
+                    )
+
+                except Exception as e:
+                    error_msg = f"Error syncing daily performance for advertiser {advertiser_id}: {str(e)}"
+                    logger.error(f"[Task {task_id}] {error_msg}")
+                    results['errors'].append(error_msg)
+                    results['advertisers_failed'] += 1
+
+                    # Update sync task record with error
+                    try:
+                        sync_task = session.query(SyncTask).filter_by(
+                            task_id=f"{task_id}_{advertiser_id}"
+                        ).first()
+                        if sync_task:
+                            sync_task.status = 'failed'
+                            sync_task.error_message = str(e)
+                            sync_task.completed_at = get_current_utc_time()
+                            session.commit()
+                    except Exception:
+                        pass
+
+                    continue
+
+            results['completed_at'] = datetime.now().isoformat()
+            results['success'] = True
+
+            logger.info(
+                f"[Task {task_id}] Daily performance data sync completed: "
+                f"{results['advertisers_processed']} advertisers processed, "
+                f"{results['advertisers_failed']} failed, "
+                f"{results['total_records_synced']} total records synced"
+            )
+
+            return results
+
+        except Exception as e:
+            logger.error(f"[Task {task_id}] Daily performance data sync failed: {e}")
+            results['success'] = False
+            results['error'] = str(e)
+            raise

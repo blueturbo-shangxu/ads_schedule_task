@@ -42,5 +42,15 @@ celery_app.conf.update(
             'task': 'tasks.daily_sync_changelog',
             'schedule': crontab(hour=0, minute=30),
         },
+        # Task 4: Sync hourly performance data every hour (for last 3 hours)
+        'hourly-sync-performance-data': {
+            'task': 'tasks.hourly_sync_performance_data',
+            'schedule': crontab(minute=0),  # Every hour at :00
+        },
+        # Task 5: Sync daily performance data at 03:00 (for yesterday, 24 hours in 2 requests)
+        'daily-sync-performance-data': {
+            'task': 'tasks.daily_sync_performance_data',
+            'schedule': crontab(hour=3, minute=0),
+        },
     },
 )
