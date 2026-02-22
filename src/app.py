@@ -5,7 +5,7 @@ FastAPI application for syncing TikTok Ads data
 """
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from .api import auth, sync, performance, tasks, changelog
+from .api import auth, sync, performance, tasks, changelog, advertisers
 from .api import test_tasks  # Test endpoints for scheduled tasks
 from .utils.config import config
 from .utils.logger import logger
@@ -34,6 +34,7 @@ app.include_router(sync.router)
 app.include_router(performance.router)
 app.include_router(tasks.router)
 app.include_router(changelog.router)
+app.include_router(advertisers.router)  # Advertiser management
 app.include_router(test_tasks.router)  # Test endpoints
 
 
@@ -46,6 +47,7 @@ async def root():
         "status": "running",
         "endpoints": {
             "auth": "/auth",
+            "accounts": "/accounts",
             "sync": "/sync",
             "performance": "/performance",
             "tasks": "/tasks",

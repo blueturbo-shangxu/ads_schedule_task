@@ -139,12 +139,13 @@ async def callback(
                 sync_result = sync_service.sync_advertiser_info(advertiser_ids)
                 logger.info(f"Synced {sync_result['synced_count']} advertisers")
 
-        # Return success page
+        # Return success page with auto-redirect to advertiser management
         html_content = f"""
         <!DOCTYPE html>
         <html>
         <head>
             <title>Authorization Successful</title>
+            <meta http-equiv="refresh" content="2;url=/accounts/">
             <style>
                 body {{
                     font-family: Arial, sans-serif;
@@ -180,15 +181,28 @@ async def callback(
                     padding: 15px;
                     border-radius: 5px;
                     margin: 15px 0;
+                    max-height: 200px;
+                    overflow-y: auto;
                 }}
-                .btn {{
+                .redirect-notice {{
+                    margin-top: 30px;
+                    padding: 15px;
+                    background: #e8f4f8;
+                    border-left: 4px solid #3498db;
+                    border-radius: 4px;
+                    color: #2c3e50;
+                }}
+                .spinner {{
                     display: inline-block;
-                    margin-top: 20px;
-                    padding: 10px 20px;
-                    background-color: #3498db;
-                    color: white;
-                    text-decoration: none;
-                    border-radius: 5px;
+                    width: 20px;
+                    height: 20px;
+                    border: 3px solid rgba(52, 152, 219, 0.3);
+                    border-radius: 50%;
+                    border-top-color: #3498db;
+                    animation: spin 1s ease-in-out infinite;
+                }}
+                @keyframes spin {{
+                    to {{ transform: rotate(360deg); }}
                 }}
             </style>
         </head>
@@ -202,6 +216,10 @@ async def callback(
                     </div>
                     <p><strong>Total:</strong> {len(advertiser_ids)} advertiser(s)</p>
                     <p><strong>Expires At:</strong> {result.get('expires_at')}</p>
+                </div>
+                <div class="redirect-notice">
+                    <div class="spinner"></div>
+                    Redirecting to Advertiser Management...
                 </div>
             </div>
         </body>
