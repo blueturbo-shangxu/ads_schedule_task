@@ -1,0 +1,442 @@
+---
+name: CI Build
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - develop
+      - "**"
+    tags:
+      - "v*"
+      - "*"
+
+env:
+  # Atlantis 打包上传工具路径
+  ATLS_OSS: "/usr/local/domob/bin/atlantis-oss"
+  ATLS_NPM: "/usr/local/node-12.16.3/bin/npm"
+  ATLS_API: "http://atlantis-api.bluemedia-inc.com"
+  ATLS_API_NEW: "https://atlantis-api.bluemedia-inc.com"
+
+  # 项目相关
+  ATLS_PROJECT_ROOT: ${{ github.workspace }}
+  ATLS_SVC_NAME: ${{ github.event.repository.name }}
+  ATLS_BUILD_EXEC_DIR: "./"
+  ATLS_LOCAL_CONTROL_SH: 0
+
+  # Docker 构建相关
+  ATLS_DOCKER_FILE_PATH: "Dockerfile"
+  ATLS_LOCAL_DOCKERFILE: 1
+  ATLS_USE_LOCAL_BUILD_SH: 0
+  ATLS_LOCAL_BUILD_FILE_PATH: "./build.sh"
+  ATLS_BUILD_RETURN_CODE: 1
+  ATLS_AUTO_DEPLOY: 1
+
+  # Go 版本
+  ATLS_GOROOT: "/usr/local/go-1.24.5"
+
+  # Java/Maven
+  ATLS_JAVA_HOME: "/usr/local/java/jdk1.8.0_144"
+  ATLS_MAVEN_BIN: "/usr/local/apache-maven-3.6.3/bin/mvn"
+  PYTHON_ENV: "~/venv3/bin/python"
+  ATLS_RPC_TARGET_DIR: "./"
+
+  # Thrift/Proto 相关
+  ATLS_THRIFT_COMPILE_ENABLED: 0
+  ATLS_PROTO_COMPILE_ENABLED: 0
+
+jobs:
+  # ========== 生产环境构建 (master/main) ==========
+  compile_prod:
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+    runs-on: [self-hosted]
+    env:
+      ATLS_ENV: "prod"
+      ATLS_BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        run: |
+          set -e
+          echo "📂 进入构建目录: $ATLS_BUILD_EXEC_DIR"
+          cd "$ATLS_BUILD_EXEC_DIR" || { echo "❌ 无法进入目录 $ATLS_BUILD_EXEC_DIR"; exit 1; }
+
+          # 设置请求数据
+          ATLS_BUILD_REQ_DATA=$(
+            jq -n \
+              --arg svc_name "$ATLS_SVC_NAME" \
+              --arg ns "$ATLS_NS" \
+              --arg env "$ATLS_ENV" \
+              --arg branch "$ATLS_BRANCH" \
+              --arg runningImage "${ATLS_RUNNING_BASE_IMAGE:-}" \
+              --arg dockerfilePath "$ATLS_DOCKER_FILE_PATH" \
+              --arg git_tag "${GITHUB_REF_NAME:-}" \
+              '{
+                svc_name: $svc_name,
+                namespace: $ns,
+                env: $env,
+                svc_branch: $branch,
+                ext_args: {
+                  runningImage: $runningImage,
+                  dockerfilePath: $dockerfilePath,
+                  git_tag: $git_tag
+                }
+              }'
+          )
+          export ATLS_BUILD_REQ_DATA=$(echo "$ATLS_BUILD_REQ_DATA" | jq -c .)
+
+          # 设置路径变量
+          export ATLS_PROJECT_ROOT="${ATLS_PROJECT_ROOT}"
+          export ATLS_BUILD_EXEC_DIR="$ATLS_PROJECT_ROOT/${ATLS_BUILD_EXEC_DIR}"
+          export ATLS_RPC_TARGET_DIR="$ATLS_PROJECT_ROOT/${ATLS_RPC_TARGET_DIR}"
+          export ATLS_PIPELINE_ID="${{ github.run_id }}"
+          export ATLS_PIPELINE_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          # 拉取并执行构建脚本
+          source <(curl -sSL https://git.domob-inc.cn/bluefocus/atlantis/-/raw/master/libs/ci.sh)
+          atls::ci_control
+
+  # ========== 预发布环境构建 (develop) ==========
+  compile_pre:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: [self-hosted]
+    env:
+      ATLS_ENV: "pre"
+      ATLS_BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        run: |
+          set -e
+          cd "$ATLS_BUILD_EXEC_DIR" || exit 1
+
+          ATLS_BUILD_REQ_DATA=$(
+            jq -n \
+              --arg svc_name "$ATLS_SVC_NAME" \
+              --arg ns "$ATLS_NS" \
+              --arg env "$ATLS_ENV" \
+              --arg branch "$ATLS_BRANCH" \
+              --arg runningImage "${ATLS_RUNNING_BASE_IMAGE:-}" \
+              --arg dockerfilePath "$ATLS_DOCKER_FILE_PATH" \
+              '{
+                svc_name: $svc_name,
+                namespace: $ns,
+                env: $env,
+                svc_branch: $branch,
+                ext_args: {
+                  runningImage: $runningImage,
+                  dockerfilePath: $dockerfilePath
+                }
+              }'
+          )
+          export ATLS_BUILD_REQ_DATA=$(echo "$ATLS_BUILD_REQ_DATA" | jq -c .)
+          export ATLS_PROJECT_ROOT="${ATLS_PROJECT_ROOT}"
+          export ATLS_BUILD_EXEC_DIR="$ATLS_PROJECT_ROOT/${ATLS_BUILD_EXEC_DIR}"
+          export ATLS_RPC_TARGET_DIR="$ATLS_PROJECT_ROOT/${ATLS_RPC_TARGET_DIR}"
+          export ATLS_PIPELINE_ID="${{ github.run_id }}"
+          export ATLS_PIPELINE_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          source <(curl -sSL https://git.domob-inc.cn/bluefocus/atlantis/-/raw/master/libs/ci.sh)
+          atls::ci_control
+
+  # ========== Tag 构建 ==========
+  compile_tag:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: [self-hosted]
+    env:
+      ATLS_ENV: "prod"
+      ATLS_GIT_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        run: |
+          set -e
+          cd "$ATLS_BUILD_EXEC_DIR" || exit 1
+
+          ATLS_BUILD_REQ_DATA=$(
+            jq -n \
+              --arg svc_name "$ATLS_SVC_NAME" \
+              --arg ns "$ATLS_NS" \
+              --arg env "$ATLS_ENV" \
+              --arg branch "" \
+              --arg runningImage "${ATLS_RUNNING_BASE_IMAGE:-}" \
+              --arg dockerfilePath "$ATLS_DOCKER_FILE_PATH" \
+              --arg git_tag "$ATLS_GIT_TAG" \
+              '{
+                svc_name: $svc_name,
+                namespace: $ns,
+                env: $env,
+                svc_branch: $branch,
+                ext_args: {
+                  runningImage: $runningImage,
+                  dockerfilePath: $dockerfilePath,
+                  git_tag: $git_tag
+                }
+              }'
+          )
+          export ATLS_BUILD_REQ_DATA=$(echo "$ATLS_BUILD_REQ_DATA" | jq -c .)
+          export ATLS_PROJECT_ROOT="${ATLS_PROJECT_ROOT}"
+          export ATLS_BUILD_EXEC_DIR="$ATLS_PROJECT_ROOT/${ATLS_BUILD_EXEC_DIR}"
+          export ATLS_RPC_TARGET_DIR="$ATLS_PROJECT_ROOT/${ATLS_RPC_TARGET_DIR}"
+          export ATLS_PIPELINE_ID="${{ github.run_id }}"
+          export ATLS_PIPELINE_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          source <(curl -sSL https://git.domob-inc.cn/bluefocus/atlantis/-/raw/master/libs/ci.sh)
+          atls::ci_control
+
+  # ========== 测试环境构建 (除 master/develop/tags 外的其他分支) ==========
+  compile_test:
+    if: |
+      github.ref != 'refs/heads/master' &&
+      github.ref != 'refs/heads/main' &&
+      github.ref != 'refs/heads/develop' &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: [self-hosted]
+    env:
+      ATLS_ENV: "test"
+      ATLS_BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build
+        run: |
+          set -e
+          cd "$ATLS_BUILD_EXEC_DIR" || exit 1
+
+          ATLS_BUILD_REQ_DATA=$(
+            jq -n \
+              --arg svc_name "$ATLS_SVC_NAME" \
+              --arg ns "$ATLS_NS" \
+              --arg env "$ATLS_ENV" \
+              --arg branch "$ATLS_BRANCH" \
+              --arg runningImage "${ATLS_RUNNING_BASE_IMAGE:-}" \
+              --arg dockerfilePath "$ATLS_DOCKER_FILE_PATH" \
+              '{
+                svc_name: $svc_name,
+                namespace: $ns,
+                env: $env,
+                svc_branch: $branch,
+                ext_args: {
+                  runningImage: $runningImage,
+                  dockerfilePath: $dockerfilePath
+                }
+              }'
+          )
+          export ATLS_BUILD_REQ_DATA=$(echo "$ATLS_BUILD_REQ_DATA" | jq -c .)
+          export ATLS_PROJECT_ROOT="${ATLS_PROJECT_ROOT}"
+          export ATLS_BUILD_EXEC_DIR="$ATLS_PROJECT_ROOT/${ATLS_BUILD_EXEC_DIR}"
+          export ATLS_RPC_TARGET_DIR="$ATLS_PROJECT_ROOT/${ATLS_RPC_TARGET_DIR}"
+          export ATLS_PIPELINE_ID="${{ github.run_id }}"
+          export ATLS_PIPELINE_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          source <(curl -sSL https://git.domob-inc.cn/bluefocus/atlantis/-/raw/master/libs/ci.sh)
+          atls::ci_control
+
+  # ========== Master 构建成功后自动打 Tag ==========
+  pub_to_tag:
+    needs: compile_prod
+    if: github.ref == 'refs/heads/master'
+    runs-on: [self-hosted]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITLAB_ACCESS_TOKEN }}
+
+      - name: Create and push tag
+        env:
+          TOKEN: ${{ secrets.GITLAB_ACCESS_TOKEN }}
+        run: |
+          set -x
+          source version.sh
+          echo "publish atlantis tag, $VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "v$VERSION ci complete"
+          git push origin "v$VERSION"
+
+  # ========== 构建成功通知 ==========
+  report_success:
+    needs: [compile_prod, compile_pre, compile_tag, compile_test]
+    if: always() && !failure() && !cancelled()
+    runs-on: [self-hosted]
+    steps:
+      - name: Report success
+        env:
+          ATLS_API_NEW: "https://atlantis-api.bluemedia-inc.com"
+        run: |
+          finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          json_data=$(jq -n \
+            --arg svc_name "$ATLS_SVC_NAME" \
+            --arg project_id "${{ github.repository_id }}" \
+            --arg pipeline_id "${{ github.run_id }}" \
+            --arg web_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --arg short_sha "${{ github.sha }}" \
+            --arg status "success" \
+            --arg branch "${{ github.ref_name }}" \
+            --arg author "${{ github.actor }}" \
+            --arg finished_at "$finished" \
+            --arg email "${{ github.event.pusher.email }}" \
+            '{
+              svc_name: $svc_name,
+              project_id: ($project_id | tonumber? // null),
+              pipeline_id: ($pipeline_id | tonumber? // null),
+              job_id: null,
+              job_url: $web_url,
+              short_sha: ($short_sha | .[0:8]),
+              status: $status,
+              branch: $branch,
+              author: $author,
+              finished_at: $finished_at,
+              email: $email,
+              msg: ""
+            }')
+
+          curl -X POST -H "Content-Type: application/json" \
+            -H "skip: atlantis" \
+            -H "X-Atlantis-UUID:$ATLS_SVC_NAME" \
+            -d "$json_data" "${ATLS_API_NEW}/deploy/ci/report"
+
+  # ========== 构建失败通知 ==========
+  report_failed:
+    needs: [compile_prod, compile_pre, compile_tag, compile_test]
+    if: failure()
+    runs-on: [self-hosted]
+    permissions:
+      actions: read
+    steps:
+      - name: Get failed job info and report
+        env:
+          ATLS_API_NEW: "https://atlantis-api.bluemedia-inc.com"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # ========== 1. 获取失败的 job 信息 ==========
+          echo "====>> 获取 job 列表..."
+          jobs_json=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs")
+
+          # 获取第一个失败的 job
+          failed_job_id=$(echo "$jobs_json" | jq -r '[.jobs[] | select(.conclusion=="failure")] | .[0].id // empty')
+          failed_job_name=$(echo "$jobs_json" | jq -r '[.jobs[] | select(.conclusion=="failure")] | .[0].name // empty')
+          failed_job_url=$(echo "$jobs_json" | jq -r '[.jobs[] | select(.conclusion=="failure")] | .[0].html_url // empty')
+          failed_job_started=$(echo "$jobs_json" | jq -r '[.jobs[] | select(.conclusion=="failure")] | .[0].started_at // empty')
+          failed_job_completed=$(echo "$jobs_json" | jq -r '[.jobs[] | select(.conclusion=="failure")] | .[0].completed_at // empty')
+
+          # 如果没有获取到 job 信息，使用默认值
+          if [[ -z "$failed_job_url" ]]; then
+            failed_job_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
+
+          echo "====>> 失败的 job: name=$failed_job_name, id=$failed_job_id"
+
+          # ========== 2. 下载并解析日志 ==========
+          msg="Build failed - unable to fetch logs"
+
+          if [[ -n "$failed_job_id" ]]; then
+            echo "====>> 下载 job 日志 (job_id=$failed_job_id)..."
+            # 使用 job logs API: GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs
+            http_code=$(curl -s -w "%{http_code}" -L -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/jobs/${failed_job_id}/logs" \
+              -o /tmp/job.log)
+
+            echo "====>> HTTP 响应码: $http_code"
+
+            if [[ "$http_code" == "200" ]] && [[ -f /tmp/job.log ]] && [[ -s /tmp/job.log ]]; then
+              echo "====>> 读取日志文件..."
+              # 提取最后 200 行（与 GitLab 版本一致）
+              msg=$(tail -n 200 /tmp/job.log 2>/dev/null || echo "Failed to read log file")
+            else
+              echo "====>> 下载日志失败，HTTP 响应码: $http_code"
+              if [[ -f /tmp/job.log ]]; then
+                cat /tmp/job.log 2>/dev/null || true
+              fi
+            fi
+
+            # 清理临时文件
+            rm -f /tmp/job.log 2>/dev/null || true
+          else
+            echo "====>> 未找到失败的 job id，跳过日志下载"
+          fi
+
+          # ========== 3. 计算 duration（可选） ==========
+          duration=""
+          if [[ -n "$failed_job_started" ]] && [[ -n "$failed_job_completed" ]]; then
+            started_ts=$(date -d "$failed_job_started" +%s 2>/dev/null || echo "")
+            completed_ts=$(date -d "$failed_job_completed" +%s 2>/dev/null || echo "")
+            if [[ -n "$started_ts" ]] && [[ -n "$completed_ts" ]]; then
+              duration=$((completed_ts - started_ts))
+            fi
+          fi
+
+          # ========== 4. 组装并上报 ==========
+          if [[ -z "$duration" ]]; then
+            duration_json="null"
+          else
+            duration_json="$duration"
+          fi
+
+          json_data=$(jq -n \
+            --arg svc_name "$ATLS_SVC_NAME" \
+            --arg project_id "${{ github.repository_id }}" \
+            --arg pipeline_id "${{ github.run_id }}" \
+            --arg job_id "$failed_job_id" \
+            --arg web_url "$failed_job_url" \
+            --arg short_sha "${{ github.sha }}" \
+            --arg status "failed" \
+            --arg branch "${{ github.ref_name }}" \
+            --arg author "${{ github.actor }}" \
+            --arg created_at "$failed_job_started" \
+            --arg started_at "$failed_job_started" \
+            --arg finished_at "$finished" \
+            --argjson duration "$duration_json" \
+            --arg email "${{ github.event.pusher.email }}" \
+            --arg msg "$msg" \
+            '{
+              svc_name: $svc_name,
+              project_id: ($project_id | tonumber? // null),
+              pipeline_id: ($pipeline_id | tonumber? // null),
+              job_id: (if $job_id == "" then null else ($job_id | tonumber? // null) end),
+              job_url: $web_url,
+              short_sha: ($short_sha | .[0:8]),
+              status: $status,
+              branch: $branch,
+              author: $author,
+              created_at: $created_at,
+              started_at: $started_at,
+              finished_at: $finished_at,
+              duration: $duration,
+              queued_duration: null,
+              email: $email,
+              msg: $msg
+            }')
+
+          echo "====>> 上报数据:"
+          echo "$json_data" | jq .
+
+          curl -X POST -H "Content-Type: application/json" \
+            -H "skip: atlantis" \
+            -H "X-Atlantis-UUID:$ATLS_SVC_NAME" \
+            -d "$json_data" "${ATLS_API_NEW}/deploy/ci/report"
